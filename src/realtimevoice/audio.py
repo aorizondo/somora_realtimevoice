@@ -5,12 +5,43 @@ from __future__ import annotations
 import base64
 import binascii
 import struct
+from typing import Callable, Protocol
 
 import numpy as np
 
 TARGET_SAMPLE_RATE = 24_000
 DEFAULT_FRAME_MS = 20
 MS_PER_FRAME = {}
+
+
+class AudioSink(Protocol):
+    """Where a transport that carries audio itself (WebRTC RTP) takes the
+    assistant's speech instead of `response.output_audio.delta` events.
+
+    The session writes 24 kHz mono PCM16 as it is synthesised (already paced,
+    so the sink holds only the pacing lead) and the sink plays it out in real
+    time. `on_playout(kind, response_id, item_id, played_ms)` is set by the
+    session; the sink calls it with kind `started` (first audio actually
+    played) or `stopped` (an `end()`ed response drained).
+    """
+
+    on_playout: Callable[[str, str, str, float], None] | None
+
+    @property
+    def playing(self) -> bool:
+        """True while queued audio has not been played out yet."""
+        ...
+
+    def write(self, response_id: str, item_id: str, pcm24k: bytes) -> None: ...
+
+    def end(self, response_id: str) -> None:
+        """No more audio follows for this response."""
+        ...
+
+    def flush(self) -> list[tuple[str, str, float, float]]:
+        """Drop everything queued. Returns (response_id, item_id, played_ms,
+        dropped_ms) for each response that still had unplayed audio."""
+        ...
 
 
 def decode_base64_pcm16(data: str) -> bytes:

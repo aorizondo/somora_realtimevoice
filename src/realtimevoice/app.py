@@ -21,24 +21,13 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from .auth import require_ws_auth, ws_subprotocol_to_accept
+from .auth import extract_openai_ws_token, extract_ws_token, require_ws_auth, ws_subprotocol_to_accept
 from .backends.base import Backends
 from .backends.openai_http import build_backends
-from .catalog import ResolvedSelection, SelectionError
-from .config import Settings, SettingsLoadError, SettingsStore
+from .config import Settings, SettingsLoadError, SettingsStore, WebRtcConfig
 from .errors import BackendError
-from .profiles import (
-    PROFILE_PREFIX,
-    PROFILE_TEST_PREFIX,
-    VOICE_ROUTE_PREFIX,
-    TestTicketError,
-    pending_selection,
-    resolve_default_set,
-    resolve_profile,
-    resolve_test,
-    resolve_voice_route_full,
-)
-from .session import RealtimeSession
+from .ephemeral import EphemeralStore
+from .transport import TransportRefusal, close_opened, open_session, pump_events
 
 WEB_DIR = Path(__file__).parent / "web"
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -131,6 +120,7 @@ def create_app(
     backend_factory: BackendFactory | None = None,
     auth_token: str = "",
     web_dir: Path | None = None,
+    webrtc: WebRtcConfig | None = None,
 ) -> FastAPI:
     store = settings_store or SettingsStore()
     factory = backend_factory or default_backend_factory
@@ -143,6 +133,7 @@ def create_app(
         try:
             yield
         finally:
+            await app.state.webrtc_calls.close_all()
             for session in list(app.state.sessions.values()):
                 session.close()
             await app.state.http_client.aclose()
@@ -154,6 +145,8 @@ def create_app(
     app.state.revision = detect_revision()
     app.state.sessions = {}
     app.state.http_client = None
+    app.state.webrtc_config = webrtc or WebRtcConfig()
+    app.state.ephemeral = EphemeralStore()
     from .profiles import Base64LRU, ProfileTestStore
     from .voices import SampleStore
 
@@ -190,9 +183,14 @@ def create_app(
     from .routes_catalog import register_catalog_routes
     from .routes_profiles import register_profile_routes
 
+    from .routes_realtime import register_realtime_routes
+    from .webrtc import CallRegistry
+
+    app.state.webrtc_calls = CallRegistry(app.state.webrtc_config.max_calls)
     register_settings_routes(app)
     register_catalog_routes(app)
     register_profile_routes(app)
+    register_realtime_routes(app)
 
     @app.get("/v1/models")
     async def list_models(request: Request) -> dict:
@@ -237,146 +235,66 @@ def create_app(
 
     @app.websocket("/v1/realtime")
     async def realtime_endpoint(websocket: WebSocket, model: str = "") -> None:
+        initial_session: dict | None = None
+        warnings: list[str] = []
         if not require_ws_auth(websocket, app.state.auth_token):
-            await _refuse(websocket, 401, "invalid_token", "invalid or missing token", close_code=4401)
-            return
+            # an ephemeral token (client_secrets) is the other way in: single
+            # use, and it carries the session the client asked for
+            entry = app.state.ephemeral.consume(
+                extract_ws_token(websocket) or extract_openai_ws_token(websocket) or ""
+            )
+            if entry is None:
+                await _refuse(websocket, 401, "invalid_token", "invalid or missing token", close_code=4401)
+                return
+            stored_model = (entry.get("model") or "") if isinstance(entry.get("model"), str) else ""
+            if stored_model and stored_model != model:
+                await _refuse(
+                    websocket, 403, "model_mismatch", "the token was issued for another model", close_code=4403
+                )
+                return
+            from .webrtc import sanitize_session
+
+            initial_session = sanitize_session(entry, warnings, transport_fields=False)
         try:
-            settings = await store.get()
-        except SettingsLoadError as exc:
-            await _refuse(websocket, 503, "settings_unavailable", sanitize_close_reason(str(exc)), close_code=1011)
+            opened = await open_session(
+                app, model, initial_session=initial_session or None, warnings=warnings
+            )
+        except TransportRefusal as exc:
+            await _refuse(websocket, exc.status, exc.code, exc.message, close_code=exc.close_code)
             return
-        # resolve the model to a frozen snapshot BEFORE any backend exists;
-        # an unknown set is rejected explicitly (no silent default)
-        voice_route: dict | None = None
-        route_pending = False
-        route_resolver = None
-        selection: ResolvedSelection | None = None
-        connect_warnings: list[str] = []
+        session = opened.session
         try:
-            if model.startswith(PROFILE_TEST_PREFIX):
-                ticket = model[len(PROFILE_TEST_PREFIX):]
-                entry = app.state.profile_tests.get(ticket)
-                if entry is None:
-                    raise TestTicketError(ticket)
-                pid, _expires = entry
-                selection, voice_route = resolve_test(
-                    settings, pid,
-                    sample_store=app.state.sample_store, b64_cache=app.state.b64_cache,
-                    # F10: the unsaved editor selection captured with the ticket
-                    spec_override=app.state.profile_tests.spec_for(ticket),
-                )
-                voice_route = dict(voice_route)
-            elif model.startswith(PROFILE_PREFIX):
-                pid = model[len(PROFILE_PREFIX):]
-                selection, voice_route = resolve_profile(
-                    settings, pid,
-                    sample_store=app.state.sample_store, b64_cache=app.state.b64_cache,
-                )
-                voice_route = dict(voice_route)
-            elif model.startswith(VOICE_ROUTE_PREFIX):
-                target = model[len(VOICE_ROUTE_PREFIX):]
-                if target == "auto" or not target:
-                    # late binding: accept, no backends bound until the first
-                    # voice-carrying session.update resolves the full profile
-                    selection = pending_selection(settings)
-                    route_pending = True
-                    voice_route = {
-                        "mode": "auto",
-                        "requested": "",
-                        "profile": "",
-                        "revision": 0,
-                    }
+            await websocket.accept(subprotocol=ws_subprotocol_to_accept(websocket))
 
-                    def _resolver(voice: str, _settings=settings):
-                        return resolve_voice_route_full(
-                            _settings, voice,
-                            sample_store=app.state.sample_store, b64_cache=app.state.b64_cache,
-                        )
-
-                    route_resolver = _resolver
-                else:
-                    selection, voice_route = resolve_voice_route_full(
-                        settings, target,
-                        sample_store=app.state.sample_store, b64_cache=app.state.b64_cache,
-                    )
-                    voice_route = dict(voice_route)
-            else:
-                # a client naming no set: the set for other apps
-                selection, voice_route = resolve_default_set(
-                    settings, sample_store=app.state.sample_store, b64_cache=app.state.b64_cache,
-                )
-                voice_route = dict(voice_route)
-                voice_route["requested"] = model
-        except SelectionError as exc:
-            reason = sanitize_close_reason(str(exc))
-            await _refuse(websocket, 404, getattr(exc, "code", None) or "unknown_model", reason, close_code=4404)
-            return
-        assert selection is not None
-        await websocket.accept(subprotocol=ws_subprotocol_to_accept(websocket))
-        if route_pending:
-            # no STT/LLM/TTS backend may be bound before the route resolves
-            backends = Backends()
-        else:
-            backends = factory(selection.settings, app.state.http_client)
-        profile_mode = bool(voice_route and voice_route.get("mode") == "profile")
-        session = RealtimeSession(
-            backends=backends,
-            settings=selection.settings,
-            model=model,
-            voice_frozen=profile_mode,
-            resolved_info=None if route_pending else selection.info(),
-            voice_route=voice_route if not route_pending else None,
-            route_pending=route_pending,
-            route_resolver=route_resolver,
-            full_backend_factory=(
-                (lambda s: factory(s, app.state.http_client)) if route_pending else None
-            ),
-            closed_cb=lambda sid: app.state.sessions.pop(sid, None),
-            warnings=connect_warnings,
-        )
-        app.state.sessions[session.id] = session
-
-        async def sender() -> None:
-            async for event in session.events():
+            async def send(event: dict) -> None:
                 await websocket.send_json(event)
 
-        sender_task = asyncio.get_running_loop().create_task(sender())
-        try:
-            while True:
-                message = await websocket.receive()
-                if message.get("type") == "websocket.disconnect":
-                    break
-                text = message.get("text")
-                if text is None:
-                    session._emit_error(
-                        "binary frames are not supported; send JSON events",
-                        code="binary_frame_not_supported",
-                    )
-                    continue
-                try:
-                    event = json.loads(text)
-                except ValueError:
-                    session._emit_error("invalid JSON frame", code="invalid_json")
-                    continue
-                if isinstance(event, dict):
-                    session.handle_event(event)
-                else:
-                    session._emit_error("event must be a JSON object", code="invalid_json")
-        except WebSocketDisconnect:
-            pass
-        finally:
-            # External teardown (TestClient, server shutdown) may cancel this
-            # task mid-cleanup; keep the cleanup itself running shielded so
-            # no task or async generator is destroyed while pending.
-            sender_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await sender_task
+            opened.sender_task = asyncio.get_running_loop().create_task(pump_events(session, send))
             try:
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(session.aclose())
-            finally:
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(backends.aclose())
+                while True:
+                    message = await websocket.receive()
+                    if message.get("type") == "websocket.disconnect":
+                        break
+                    text = message.get("text")
+                    if text is None:
+                        session._emit_error(
+                            "binary frames are not supported; send JSON events",
+                            code="binary_frame_not_supported",
+                        )
+                        continue
+                    try:
+                        event = json.loads(text)
+                    except ValueError:
+                        session._emit_error("invalid JSON frame", code="invalid_json")
+                        continue
+                    if isinstance(event, dict):
+                        session.handle_event(event)
+                    else:
+                        session._emit_error("event must be a JSON object", code="invalid_json")
+            except WebSocketDisconnect:
+                pass
+        finally:
+            await close_opened(opened)
 
     if web and web.exists():
         # `/` leads to the management UI; the static mount below also serves

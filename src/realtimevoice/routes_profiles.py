@@ -43,6 +43,7 @@ from .profiles import (
 )
 from .symbol_filter import strip_emoji_for_speech
 from .voices import (
+    MAX_SAMPLE_BYTES,
     SampleValidationError,
     canonicalise_wav,
     gc_eligible,
@@ -693,7 +694,17 @@ async def upload_sample(
     settings = await store.get()
     if voice_id not in settings.voices:
         raise HTTPException(status_code=404, detail=f"voice '{voice_id}' not found")
-    raw = await file.read()
+    # bounded read: a larger upload is refused after cap + 1 bytes, not
+    # after the whole body is in memory
+    raw = bytearray()
+    while True:
+        block = await file.read(1 << 20)
+        if not block:
+            break
+        raw += block
+        if len(raw) > MAX_SAMPLE_BYTES:
+            raise ApiError(413, "too_large", f"sample exceeds {MAX_SAMPLE_BYTES} bytes")
+    raw = bytes(raw)
     try:
         canonical = canonicalise_wav(raw)
     except SampleValidationError as exc:

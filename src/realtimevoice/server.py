@@ -36,12 +36,16 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         logger.error("cannot prepare data dir: %s", exc)
         return 1
+    except ValueError as exc:
+        logger.error("invalid configuration: %s", exc)
+        return 1
     if args.print_token:
         print(server_config.auth_token)
         return 0
     app = create_app(
         settings_store=SettingsStore(data_dir=server_config.data_dir),
         auth_token=server_config.auth_token,
+        webrtc=server_config.webrtc,
     )
     logger.info(
         "realtimevoice listening on %s:%s (data dir: %s)",

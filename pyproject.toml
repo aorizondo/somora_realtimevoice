@@ -20,6 +20,8 @@ dependencies = [
   "emoji>=2.15,<3",
   "python-multipart>=0.0.9",
   "onnxruntime>=1.18",
+  "aiortc>=1.18,<2",
+  "av>=14,<20",
 ]
 
 [project.optional-dependencies]

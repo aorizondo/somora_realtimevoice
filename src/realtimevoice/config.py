@@ -14,6 +14,7 @@ import re
 import secrets
 import stat
 import time
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
@@ -978,14 +979,76 @@ def migrate_v2_data(data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+@dataclass(frozen=True)
+class WebRtcConfig:
+    """WebRTC transport settings (process level, from the environment).
+
+    `ice_servers` is a tuple of {urls, username?, credential?} dicts and is
+    never None: an empty list means host candidates only (aiortc would add a
+    public STUN server for None). It may carry TURN credentials, so it is
+    never logged."""
+
+    enabled: bool = True
+    ice_servers: tuple[dict[str, Any], ...] = ()
+    advertised_ip: str = ""
+    max_calls: int = 4
+    connect_timeout_s: float = 20.0
+    idle_timeout_s: float = 60.0
+    max_call_s: float = 3600.0
+
+    @classmethod
+    def from_env(cls, environ: Any = None) -> "WebRtcConfig":
+        env = os.environ if environ is None else environ
+
+        def number(name: str, default: float, minimum: float) -> float:
+            raw = str(env.get(name, "")).strip()
+            if not raw:
+                return default
+            try:
+                value = float(raw)
+            except ValueError:
+                raise ValueError(f"{name} must be a number") from None
+            if value < minimum:
+                raise ValueError(f"{name} must be at least {minimum:g}")
+            return value
+
+        enabled = str(env.get("REALTIMEVOICE_WEBRTC_ENABLED", "1")).strip().lower() not in ("0", "false", "no", "off")
+        raw_ice = str(env.get("REALTIMEVOICE_WEBRTC_ICE_SERVERS", "")).strip()
+        ice_servers: list[dict[str, Any]] = []
+        if raw_ice:
+            try:
+                parsed = json.loads(raw_ice)
+            except ValueError:
+                parsed = None
+            # the value is not echoed: it may hold TURN credentials
+            if not isinstance(parsed, list) or not all(
+                isinstance(item, dict) and item.get("urls") for item in parsed
+            ):
+                raise ValueError("REALTIMEVOICE_WEBRTC_ICE_SERVERS must be a JSON list of {urls, username?, credential?}")
+            for item in parsed:
+                ice_servers.append({k: item[k] for k in ("urls", "username", "credential") if item.get(k)})
+        return cls(
+            enabled=enabled,
+            ice_servers=tuple(ice_servers),
+            advertised_ip=str(env.get("REALTIMEVOICE_WEBRTC_ADVERTISED_IP", "")).strip(),
+            max_calls=int(number("REALTIMEVOICE_WEBRTC_MAX_CALLS", 4, 1)),
+            connect_timeout_s=number("REALTIMEVOICE_WEBRTC_CONNECT_TIMEOUT_S", 20.0, 1),
+            idle_timeout_s=number("REALTIMEVOICE_WEBRTC_IDLE_TIMEOUT_S", 60.0, 1),
+            max_call_s=number("REALTIMEVOICE_WEBRTC_MAX_CALL_S", 3600.0, 1),
+        )
+
+
 class ServerConfig:
     """Process-level configuration that never ships in the repository."""
 
-    def __init__(self, *, host: str, port: int, data_dir: str, auth_token: str):
+    def __init__(
+        self, *, host: str, port: int, data_dir: str, auth_token: str, webrtc: WebRtcConfig | None = None
+    ):
         self.host = host
         self.port = port
         self.data_dir = data_dir
         self.auth_token = auth_token
+        self.webrtc = webrtc or WebRtcConfig()
 
     @classmethod
     def load(cls, *, host: str = "127.0.0.1", port: int = 8000, data_dir: str | None = None) -> "ServerConfig":
@@ -1000,7 +1063,7 @@ class ServerConfig:
             else:
                 token = secrets.token_urlsafe(32)
                 cls._write_token(server_file, token)
-        return cls(host=host, port=port, data_dir=data_dir, auth_token=token)
+        return cls(host=host, port=port, data_dir=data_dir, auth_token=token, webrtc=WebRtcConfig.from_env())
 
     @staticmethod
     def _read_token(path: str) -> str | None:

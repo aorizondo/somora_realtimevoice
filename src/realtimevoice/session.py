@@ -26,7 +26,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
-from .audio import TARGET_SAMPLE_RATE, decode_base64_pcm16, encode_base64_pcm16, frame_ms, pcm16_to_wav
+from .audio import (
+    TARGET_SAMPLE_RATE,
+    AudioSink,
+    decode_base64_pcm16,
+    encode_base64_pcm16,
+    frame_ms,
+    pcm16_to_wav,
+)
 from .backends.base import (
     Backends,
     Finish,
@@ -287,12 +294,22 @@ class SentenceBuffer:
         self._buf = self._buf[chars:]
 
 
+class SessionConfigError(Exception):
+    """The session configuration handed to the constructor (`initial_session`)
+    was refused; `errors` holds the reasons, as session.update would report."""
+
+    def __init__(self, errors: list[str]):
+        super().__init__("; ".join(errors))
+        self.errors = list(errors)
+
+
 class EventChannel:
     """Bounded, never-blocking outbound queue; audio deltas may be evicted."""
 
-    def __init__(self, capacity: int = 256):
+    def __init__(self, capacity: int = 256, owner: str = ""):
         self._deque: collections.deque[dict[str, Any]] = collections.deque()
         self._capacity = capacity
+        self._owner = owner
         self._wake = asyncio.Event()
         self._closed = False
         self.dropped_audio = 0
@@ -311,6 +328,20 @@ class EventChannel:
                     break
             else:
                 self.dropped_events += 1
+                if self.dropped_events == 1 or self.dropped_events % 100 == 0:
+                    # a full queue lost a control event: metadata only (type, count)
+                    lifecycle_logger.warning(
+                        json.dumps(
+                            {
+                                "session_id": self._owner,
+                                "action": "out_event_dropped",
+                                "type": etype,
+                                "count": self.dropped_events,
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                    )
                 return
         self._deque.append(event)
         self._wake.set()
@@ -372,6 +403,8 @@ class ResponseContext:
     pacing_task: asyncio.Task | None = None
     pacing_started_at: float = 0.0
     pacing_delivered_ms: float = 0.0
+    # the chunk the pacing loop holds while it waits for its due time
+    pacing_inflight_ms: float = 0.0
     # total audio delivered to the client (for cancel truncation under pacing)
     delivered_audio_ms: float = 0.0
     tts_task: asyncio.Task | None = None
@@ -395,6 +428,8 @@ class ResponseContext:
     # a sentence the TTS loop has taken from the queue to fetch ahead; still
     # "queued" for a cancel's bookkeeping
     tts_ahead: list = field(default_factory=list)
+    # spoken verbatim instead of asking the LLM (speak())
+    static_text: str | None = None
 
 
 @dataclass
@@ -424,6 +459,8 @@ class RealtimeSession:
         tts_queue_max: int = 16,
         closed_cb=None,
         warnings: list[str] | None = None,
+        initial_session: dict[str, Any] | None = None,
+        audio_sink: AudioSink | None = None,
     ):
         self.id = session_id or f"sess_{uuid.uuid4().hex[:24]}"
         self.backends = backends
@@ -466,7 +503,13 @@ class RealtimeSession:
         self._route_warnings: list[str] = list(warnings or [])
         self._resolved_info = resolved_info
         self._cfg: dict[str, Any] = settings.session.model_dump()
-        self._out = EventChannel(out_capacity)
+        self._out = EventChannel(out_capacity, owner=self.id)
+        # a transport that plays the speech itself (WebRTC): audio goes to the
+        # sink, never into response.output_audio.delta events
+        self._sink = audio_sink
+        self._cleared_emitted = 0
+        if audio_sink is not None:
+            audio_sink.on_playout = self._on_playout
         self._audio_in: asyncio.Queue[bytes] = asyncio.Queue(maxsize=audio_queue_max)
         self._turns: asyncio.Queue[SttJob] = asyncio.Queue(maxsize=turn_queue_max)
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rtv-audio")
@@ -517,6 +560,13 @@ class RealtimeSession:
         # H2 soft barge-in: a timer that confirms an unconfirmed speech burst
         # after barge_in_confirm_ms while the detector keeps speaking
         self._barge_in_task: asyncio.Task | None = None
+        if initial_session:
+            # the client's configuration applies before session.created, so
+            # that event already reflects it (no session.updated afterwards)
+            config_errors = self._apply_session_update(initial_session, quiet=True)
+            if config_errors:
+                self._pool.shutdown(wait=False)
+                raise SessionConfigError(config_errors)
         self._ingest_task = self._spawn(self._ingest_loop())
         self._stt_task = self._spawn(self._stt_loop())
         self._emit(self.session_created_event())
@@ -708,7 +758,7 @@ class RealtimeSession:
                 )
                 self.interrupt("client_cancel")
             elif etype == "output_audio_buffer.clear":
-                self._emit({"type": "output_audio_buffer.cleared"})
+                self._handle_output_clear()
             elif etype == "close":
                 return
             else:
@@ -734,6 +784,13 @@ class RealtimeSession:
             raise ProtocolError(str(exc), code="invalid_audio_data") from exc
         if len(pcm) > MAX_APPEND_BYTES:
             raise ProtocolError("audio chunk too large", code="invalid_audio_data")
+        self.push_pcm(pcm)
+
+    def push_pcm(self, pcm: bytes) -> None:
+        """Microphone audio (PCM16 mono 24 kHz) from a transport that does not
+        carry it as base64 events; the same path as input_audio_buffer.append."""
+        if self._closed or self._voice_route_pending():
+            return  # fail closed: unrouted input audio is discarded (no STT)
         try:
             self._audio_in.put_nowait(pcm)
         except asyncio.QueueFull:
@@ -885,24 +942,29 @@ class RealtimeSession:
         if item is None or item.get("type") != "message" or item.get("role") != "assistant":
             self._emit_error(f"item {item_id!r} not found or not truncatable", code="item_not_found")
             return
+        self._truncate_item(item, content_index, audio_end_ms)
+
+    def _truncate_item(self, item: dict[str, Any], content_index: int, audio_end_ms: float) -> bool:
+        """Cut an assistant item's transcript where its audio was cut."""
         cut_chars = self._cut_chars_for_audio(item, audio_end_ms)
         part = item["content"][content_index] if content_index < len(item["content"]) else None
         if part is None:
             self._emit_error(f"content_index {content_index} out of range", code="invalid_content_index")
-            return
+            return False
         if "transcript" not in part:
             self._emit_error(f"content_index {content_index} holds no audio transcript", code="invalid_content_index")
-            return
+            return False
         part["transcript"] = part["transcript"][:cut_chars]
         item["truncated_audio_ms"] = audio_end_ms
         self._emit(
             {
                 "type": "conversation.item.truncated",
-                "item_id": item_id,
+                "item_id": item["id"],
                 "content_index": content_index,
                 "audio_end_ms": int(audio_end_ms),
             }
         )
+        return True
 
     def _handle_item_delete(self, item_id: Any) -> None:
         item = self._items_by_id.get(item_id) if isinstance(item_id, str) else None
@@ -1079,8 +1141,15 @@ class RealtimeSession:
             )
         return True
 
-    def _apply_session_update(self, payload: dict[str, Any]) -> None:
+    def _apply_session_update(self, payload: dict[str, Any], *, quiet: bool = False) -> list[str]:
+        """Apply a session configuration; returns the validation errors.
+
+        Quiet mode is the constructor's (`initial_session`): nothing is
+        emitted, errors are only returned, and a frozen voice is dropped
+        (logged) instead of reported."""
         if not isinstance(payload, dict):
+            if quiet:
+                return ["session must be an object"]
             raise ProtocolError("session.update requires a 'session' object")
         update: dict[str, Any] = {}
         errors: list[str] = []
@@ -1138,8 +1207,9 @@ class RealtimeSession:
                     # into a profile resolved in this same update) below
                     update["turn_detection"] = td_update
         if errors:
-            self._emit_error("; ".join(errors))
-            return
+            if not quiet:
+                self._emit_error("; ".join(errors))
+            return errors
         if self._voice_frozen and "voice" in update:
             # the set pinned the voice for this session; the rest of the
             # update still applies (partial-update semantics preserved). The
@@ -1158,6 +1228,10 @@ class RealtimeSession:
         new_signature = self._detector_signature_for(self._turn_detection_cfg())
         if new_signature != self._detector_signature:
             self._detector = self._make_detector(reason="session_update")
+        if quiet:
+            if voice_frozen_violation or route_violation:
+                self._log("initial_voice_ignored", reason=route_violation or "voice_frozen")
+            return errors
         self._emit({"type": "session.updated", "session": self.public_session()})
         if voice_frozen_violation:
             self._emit_error(
@@ -1172,6 +1246,7 @@ class RealtimeSession:
                 "open a new connection for a different voice",
                 code="voice_route_frozen",
             )
+        return errors
 
     def _translate_audio(self, audio: dict[str, Any], errors: list[str]) -> dict[str, Any]:
         update: dict[str, Any] = {}
@@ -1304,7 +1379,7 @@ class RealtimeSession:
         if self._resolved_info is not None:
             session["realtimevoice"] = self._resolved_info
         ext_block: dict[str, Any] = {
-            "output_pacing": self._cfg.get("output_pacing", "off"),
+            "output_pacing": "realtime" if self._sink is not None else self._cfg.get("output_pacing", "off"),
         }
         if self._profile_route is not None or getattr(self, "_route_warnings", None):
             ext_block["route"] = self._profile_route or {}
@@ -1324,16 +1399,24 @@ class RealtimeSession:
             if td.type != "server_vad":
                 continue
             self._in_ms += frame_ms(len(pcm), AUDIO_RATE)
-            events: list[VadEvent] = await self._loop.run_in_executor(self._pool, self._detector.process, pcm)
-            for event in events:
-                if isinstance(event, SpeechStarted):
-                    self._on_speech_started(event.stats)
-                elif isinstance(event, SpeechStopped):
-                    self._on_speech_stopped(event.utterance, event.stats)
-                elif isinstance(event, BurstDiscarded):
-                    self._on_burst_discarded(event.stats)
-                elif isinstance(event, BufferCleared):
-                    self._emit({"type": "input_audio_buffer.cleared"})
+            try:
+                events: list[VadEvent] = await self._loop.run_in_executor(self._pool, self._detector.process, pcm)
+                for event in events:
+                    if isinstance(event, SpeechStarted):
+                        self._on_speech_started(event.stats)
+                    elif isinstance(event, SpeechStopped):
+                        self._on_speech_stopped(event.utterance, event.stats)
+                    elif isinstance(event, BurstDiscarded):
+                        self._on_burst_discarded(event.stats)
+                    elif isinstance(event, BufferCleared):
+                        self._emit({"type": "input_audio_buffer.cleared"})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one bad chunk must not leave the session deaf
+                if self._closed:
+                    return
+                self._log("ingest_failed", level=logging.ERROR, reason=type(exc).__name__)
+                self._detector = self._make_detector(reason="ingest_failed")
 
     def _near_playback_tail(self) -> tuple[bool, float | None]:
         """True when now is still inside the estimated playback tail of the
@@ -1372,6 +1455,9 @@ class RealtimeSession:
             else:
                 self.interrupt("barge_in")
                 self._burst_cancelled_response = True
+        elif self._active_response is None and td.interrupt_response and self._sink is not None and self._sink.playing:
+            # the response is done but its last ~pacing lead is still playing
+            self._flush_playout_tail("barge_in")
 
     def _begin_barge_in_pending(self, resp: ResponseContext, confirm_ms: int) -> None:
         """H2: a speech_started arrived during an active response, but the burst
@@ -1698,7 +1784,24 @@ class RealtimeSession:
 
     # ------------------------------------------------------------ responses
 
-    def _request_response(self, req: dict[str, Any], *, source: str = "client", turn_epoch: int | None = None) -> None:
+    def speak(self, text: str, source: str = "commentary") -> None:
+        """Say `text` verbatim, as a response of its own (no LLM call). Same
+        rules as a client response.create: refused while a response is active."""
+        if self._closed:
+            return
+        if not isinstance(text, str) or not text.strip():
+            self._emit_error("nothing to say: text must be a non-empty string", code="invalid_request_error")
+            return
+        self._request_response({}, source=source, static_text=text)
+
+    def _request_response(
+        self,
+        req: dict[str, Any],
+        *,
+        source: str = "client",
+        turn_epoch: int | None = None,
+        static_text: str | None = None,
+    ) -> None:
         if not isinstance(req, dict):
             raise ProtocolError("response.create requires a 'response' object")
         # fail closed while a full-profile route is pending: EVERY
@@ -1715,7 +1818,7 @@ class RealtimeSession:
         if instructions is not None and not isinstance(instructions, str):
             raise ProtocolError("response.instructions must be a string")
         if self._active_response is not None:
-            if source == "client":
+            if source in ("client", "commentary"):
                 # public API: an explicit response.create during an active
                 # response stays a hard error
                 self._log(
@@ -1757,6 +1860,7 @@ class RealtimeSession:
             reserved_at=self._loop.time(),
             turn_epoch=self._turn_epoch,
             pacing=self._pacing_on(),
+            static_text=static_text,
         )
         # atomic reservation: the slot is taken synchronously, before the
         # task is spawned — back-to-back create events can never double-book
@@ -1867,11 +1971,15 @@ class RealtimeSession:
         self._cancel_barge_in_task()
         # H1: dropping the paced-but-not-yet-sent audio makes the cancel
         # effective; the untruncated audio must not count as spoken either
-        dropped_pacing_ms = self._drop_pacing_queue(resp)
+        dropped_pacing_ms = self._drop_pacing_queue(resp) + resp.pacing_inflight_ms
+        resp.pacing_inflight_ms = 0.0
         if resp.pacing_task is not None:
             resp.pacing_task.cancel()
             resp.pacing_task = None
-        total_dropped = held_ms + dropped_pacing_ms
+        # audio the transport had queued but not yet played is not heard
+        # either: after this, audio_ms is what was actually played out
+        sink_dropped_ms = self._flush_sink(resp.id)
+        total_dropped = held_ms + dropped_pacing_ms + sink_dropped_ms
         if total_dropped > 0:
             self._log(
                 "pacing_dropped_audio_ms",
@@ -1913,9 +2021,6 @@ class RealtimeSession:
             resp.tts_task.cancel()
         if resp.audio_ms > 0:
             self._truncate_response_item(resp)
-        elif "".join(resp.text_parts) and resp.item["id"] not in self._items_by_id:
-            # spoken nothing audible but said something: keep it out of context
-            pass
         self._finish_response(resp, status="cancelled")
         # identity-checked cleanup: _finish_response may have deferred work
         # scheduled, but it must never clobber a newer reservation
@@ -1923,6 +2028,61 @@ class RealtimeSession:
             self._active_response = None
         if task is not None and self._response_task is task:
             self._response_task = None
+
+    # ------------------------------------------------------ transport playout
+
+    def _on_playout(self, kind: str, response_id: str, item_id: str, played_ms: float) -> None:
+        """The audio sink reports what it plays: `started` (first audio
+        played) and `stopped` (a finished response drained)."""
+        self._emit({"type": f"output_audio_buffer.{kind}", "response_id": response_id})
+
+    def _flush_sink(self, active_id: str | None = None) -> float:
+        """Empty the audio sink. Returns the unplayed ms of `active_id` (the
+        caller folds it into that response's truncation); any other flushed
+        response is a finished one whose item is cut where its audio was cut.
+        Emits `output_audio_buffer.cleared` for each flushed response."""
+        sink = self._sink
+        if sink is None:
+            return 0.0
+        active_dropped_ms = 0.0
+        for response_id, item_id, played_ms, dropped_ms in sink.flush():
+            if response_id == active_id:
+                active_dropped_ms += dropped_ms
+            else:
+                item = self._items_by_id.get(item_id)
+                if item is not None and item.get("role") == "assistant" and dropped_ms > 0:
+                    self._truncate_item(item, 0, played_ms)
+            self._log(
+                "playout_flushed",
+                response_id=response_id,
+                item_id=item_id,
+                audio_ms=int(played_ms),
+                pacing_dropped_audio_ms=int(dropped_ms),
+            )
+            self._cleared_emitted += 1
+            self._emit({"type": "output_audio_buffer.cleared", "response_id": response_id})
+        return active_dropped_ms
+
+    def _flush_playout_tail(self, reason: str) -> None:
+        """A response that finished while its last audio is still playing
+        (the pacing lead): cut what was not played and truncate its item."""
+        self._log("playout_tail_flush", reason=reason)
+        self._flush_sink()
+
+    def _handle_output_clear(self) -> None:
+        """output_audio_buffer.clear: stop what is playing and acknowledge."""
+        resp = self._active_response
+        cleared_before = self._cleared_emitted
+        if resp is not None:
+            self.interrupt("output_audio_buffer_clear")
+        else:
+            self._flush_sink()
+        if self._cleared_emitted == cleared_before:
+            event: dict[str, Any] = {"type": "output_audio_buffer.cleared"}
+            if resp is not None:
+                event["response_id"] = resp.id
+            self._emit(event)
+
     def _truncate_response_item(self, resp: ResponseContext) -> None:
         full_text = "".join(resp.text_parts)
         # interrupt may strike while the LLM stream is still open or while the
@@ -1982,6 +2142,10 @@ class RealtimeSession:
             "usage": resp.usage,
         }
         self._emit({"type": "response.done", "response": response_obj})
+        if self._sink is not None:
+            # whatever the outcome, no audio follows: the sink may report
+            # `stopped` once it has played what it holds (no-op after a flush)
+            self._sink.end(resp.id)
         now = self._loop.time()
         # H1 playback tail: how much audio the client may still be playing
         # when the SERVER already declared the response done. Only meaningful
@@ -2088,7 +2252,7 @@ class RealtimeSession:
             # the reservation was cancelled before this task got its first
             # slice; interrupt() already emitted the coherent created/done
             return
-        if self.backends.llm is None:
+        if resp.static_text is None and self.backends.llm is None:
             self._emit_error("no LLM backend configured", code="llm_not_configured")
             self._finish_response(resp, status="failed")
             return
@@ -2105,21 +2269,25 @@ class RealtimeSession:
         try:
             resp.tts_task = self._spawn(self._tts_loop(resp))
             self._emit_response_created(resp)
-            messages = self._build_messages(resp.instructions)
-            tools = self._chat_tools()
-            # H5 request shape: how the context is laid out (roles in order,
-            # counts, tools) — never the text itself
-            self._log(
-                "llm_request",
-                response_id=resp.id,
-                turn_epoch=resp.turn_epoch,
-                backend="llm",
-                model=self.settings.llm.model,
-                role_sequence=_role_sequence(messages),
-                message_count=len(messages),
-                tools_count=len(tools or []),
-                max_tokens=self.settings.llm.extra.get("max_tokens") if isinstance(self.settings.llm.extra, dict) else None,
-            )
+            if resp.static_text is not None:
+                stream_source = _static_stream(resp.static_text)
+            else:
+                messages = self._build_messages(resp.instructions)
+                tools = self._chat_tools()
+                # H5 request shape: how the context is laid out (roles in order,
+                # counts, tools) — never the text itself
+                self._log(
+                    "llm_request",
+                    response_id=resp.id,
+                    turn_epoch=resp.turn_epoch,
+                    backend="llm",
+                    model=self.settings.llm.model,
+                    role_sequence=_role_sequence(messages),
+                    message_count=len(messages),
+                    tools_count=len(tools or []),
+                    max_tokens=self.settings.llm.extra.get("max_tokens") if isinstance(self.settings.llm.extra, dict) else None,
+                )
+                stream_source = llm.stream_chat(messages, tools)
             status = "completed"
             buffer = SentenceBuffer()
             item_created = False
@@ -2130,7 +2298,7 @@ class RealtimeSession:
             finish_reason: str | None = None
             try:
                 draining = False
-                async with contextlib.aclosing(llm.stream_chat(messages, tools)) as stream:
+                async with contextlib.aclosing(stream_source) as stream:
                     async for event in stream:
                         if self._is_stale(resp):
                             # keep consuming so the backend generator chain
@@ -2773,6 +2941,9 @@ class RealtimeSession:
             resp.first_audio_delta_at = elapsed_ms
         resp.last_audio_delta_at = elapsed_ms
         resp.delivered_audio_ms += frame_ms(len(chunk), AUDIO_RATE)
+        if self._sink is not None:
+            self._sink.write(resp.id, resp.item["id"], chunk)
+            return
         self._emit(
             {
                 "type": "response.output_audio.delta",
@@ -2787,7 +2958,9 @@ class RealtimeSession:
     # ------------------------------------------------------ H1 output pacing
 
     def _pacing_on(self) -> bool:
-        return str(self._cfg.get("output_pacing", "off")) == "realtime"
+        # a transport that plays the audio itself always paces: the sink then
+        # holds only the pacing lead, so a barge-in can still cut the speech
+        return self._sink is not None or str(self._cfg.get("output_pacing", "off")) == "realtime"
 
     def _enqueue_paced_audio(self, resp: ResponseContext, chunk: bytes, duration_ms: float) -> None:
         if resp.pacing_queue is None:
@@ -2819,6 +2992,7 @@ class RealtimeSession:
                 chunk, duration_ms = item
                 if self._is_stale(resp):
                     return
+                resp.pacing_inflight_ms = duration_ms
                 if resp.pacing_started_at == 0.0:
                     resp.pacing_started_at = self._loop.time()
                 # audio-time `emitted_ms` becomes due `lead_ms` early, so the
@@ -2829,6 +3003,7 @@ class RealtimeSession:
                     await asyncio.sleep(delay)
                 if self._is_stale(resp):
                     return
+                resp.pacing_inflight_ms = 0.0
                 self._deliver_audio_delta(resp, chunk)
                 emitted_ms += duration_ms
                 resp.pacing_delivered_ms = emitted_ms
@@ -2900,14 +3075,23 @@ class RealtimeSession:
     def _build_messages(self, one_off_instructions: str | None) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
         instructions = one_off_instructions if one_off_instructions is not None else self._cfg["instructions"]
-        if instructions:
-            messages.append({"role": "system", "content": instructions})
+        max_items = self._cfg["max_history_items"]
+        # system items (e.g. Live instructions.append) join the leading system
+        # block in order: strict chat templates refuse a system message in the
+        # middle of the history
+        leading = [instructions] if instructions else []
+        for item in self._conversation[-max_items:]:
+            if item.get("type") == "message" and item.get("role") == "system":
+                text = _item_text(item)
+                if text:
+                    leading.append(text)
+        if leading:
+            messages.append({"role": "system", "content": "\n\n".join(leading)})
         # runtime spoken-output boundary: appended to EVERY request after the
         # (user/operator) instructions — it never replaces or rewrites the
         # stored settings instructions, user content or tools; the emoji
         # strip at the TTS boundary is independent of LLM compliance
         messages.append({"role": "system", "content": SPEECH_OUTPUT_DIRECTIVE})
-        max_items = self._cfg["max_history_items"]
         # H5a: when ONE response produced both text and tool calls, its history
         # must be a SINGLE assistant message carrying `content` + `tool_calls`
         # (OpenAI chat format), followed by the tool results — never a separate
@@ -2988,6 +3172,12 @@ class RealtimeSession:
             }
             for tool in tools
         ]
+
+
+async def _static_stream(text: str) -> AsyncIterator[LLMEvent]:
+    """The LLM stream of a response that says a fixed text (speak())."""
+    yield TextDelta(text)
+    yield Finish("stop")
 
 
 def _is_pcm16_24k(fmt: Any) -> bool:

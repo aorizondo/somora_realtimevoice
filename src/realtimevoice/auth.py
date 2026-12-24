@@ -20,6 +20,15 @@ def extract_http_token(request: Request) -> str | None:
     return request.query_params.get("token")
 
 
+def extract_bearer(request: Request) -> str | None:
+    """The Bearer header only (no query token): used where a token must not
+    travel in a URL."""
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip() or None
+    return None
+
+
 def extract_ws_token(websocket: WebSocket) -> str | None:
     auth = websocket.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
@@ -40,6 +49,21 @@ def extract_ws_token(websocket: WebSocket) -> str | None:
 
 SUBPROTOCOL = "rtv.bearer"
 SUBPROTOCOL_PREFIX = SUBPROTOCOL + "."
+# OpenAI's browser form: ["realtime", "openai-insecure-api-key.<key>"]
+OPENAI_KEY_PREFIX = "openai-insecure-api-key."
+EPHEMERAL_PREFIX = "ek_rtv_"
+
+
+def extract_openai_ws_token(websocket: WebSocket) -> str | None:
+    """The key of an `openai-insecure-api-key.<key>` subprotocol, for
+    ephemeral tokens only: the instance token never travels this way."""
+    protocols = websocket.headers.get("sec-websocket-protocol", "")
+    for protocol in protocols.split(","):
+        protocol = protocol.strip()
+        if protocol.startswith(OPENAI_KEY_PREFIX):
+            token = protocol[len(OPENAI_KEY_PREFIX) :]
+            return token if token.startswith(EPHEMERAL_PREFIX) else None
+    return None
 
 
 def ws_subprotocol_to_accept(websocket: WebSocket) -> str | None:
@@ -50,6 +74,11 @@ def ws_subprotocol_to_accept(websocket: WebSocket) -> str | None:
         p.startswith(SUBPROTOCOL_PREFIX) for p in offered
     ):
         return SUBPROTOCOL
+    if "realtime" in offered:
+        return "realtime"
+    for p in offered:
+        if p.startswith(OPENAI_KEY_PREFIX):
+            return p
     return None
 
 
