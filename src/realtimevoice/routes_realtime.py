@@ -17,14 +17,14 @@ from starlette.datastructures import UploadFile
 
 from .auth import extract_bearer, token_ok
 from .ephemeral import EphemeralStore, clamp_ttl
-from .live import LiveDialect, input_items, map_live_session, new_live_id, parse_options
+from .live import LiveDialect, input_items, new_live_id, parse_options
 from .transport import TransportRefusal
 from .webrtc import (
+    AppCompat,
     CallLimitError,
     InvalidOffer,
     WebRtcCall,
     parse_dcid,
-    sanitize_session,
 )
 
 logger = logging.getLogger("realtimevoice.webrtc")
@@ -148,6 +148,7 @@ async def _start_call(
     warnings: list[str],
     call_id: str | None = None,
     live: LiveDialect | None = None,
+    compat: AppCompat | None = None,
     idle_timeout_s: float | None = None,
     items: list[dict[str, Any]] | None = None,
 ) -> tuple[WebRtcCall, str]:
@@ -155,7 +156,7 @@ async def _start_call(
     app = request.app
     call = WebRtcCall(
         app, app.state.webrtc_calls, app.state.webrtc_config,
-        call_id=call_id, live=live, idle_timeout_s=idle_timeout_s,
+        call_id=call_id, live=live, compat=compat, idle_timeout_s=idle_timeout_s,
     )
     try:
         app.state.webrtc_calls.add(call)  # the slot is taken before any await
@@ -165,6 +166,8 @@ async def _start_call(
         ) from None
     try:
         await call.open(model, initial_session=initial or None, warnings=warnings)
+        if live is not None:
+            live.attach(call.session)
         for item in items or []:
             call.session.handle_event({"type": "conversation.item.create", "item": item})
         answer = await call.start(offer, dcid)
@@ -219,13 +222,14 @@ def register_realtime_routes(app: FastAPI) -> None:
             elif not model and isinstance(session.get("model"), str):
                 model = session["model"]
             warnings: list[str] = []
-            initial = sanitize_session(session, warnings)
+            compat = AppCompat("webrtc")
+            initial = compat.initial(session, warnings)
             if len(request.app.state.webrtc_calls) >= request.app.state.webrtc_config.max_calls:
                 raise _Reject(429, "concurrency_limit", "too many calls are open; try again shortly", {"Retry-After": "5"})
             if ephemeral and store.consume(ephemeral) is None:
                 raise _Reject(401, "invalid_token", "invalid or missing token", {"WWW-Authenticate": "Bearer"})
             call, answer = await _start_call(
-                request, model=model, offer=offer, dcid=dcid, initial=initial, warnings=warnings
+                request, model=model, offer=offer, dcid=dcid, initial=initial, warnings=warnings, compat=compat
             )
         except _Reject as exc:
             return _reject_response(exc)
@@ -288,13 +292,14 @@ def register_realtime_routes(app: FastAPI) -> None:
             dialect = LiveDialect(
                 live_id, model,
                 allowed_client=options["allowed_client"], allowed_server=options["allowed_server"],
+                max_call_s=request.app.state.webrtc_config.max_call_s,
             )
             call, answer = await _start_call(
                 request,
                 model=model,
                 offer=offer,
                 dcid=dcid,
-                initial=map_live_session(session),
+                initial=dialect.map_session(session),
                 warnings=[],
                 call_id=live_id,
                 live=dialect,

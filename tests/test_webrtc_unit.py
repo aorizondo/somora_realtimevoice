@@ -9,7 +9,15 @@ import pytest
 from fake_backends import tone_pcm
 from realtimevoice.config import SettingsStore, WebRtcConfig
 from realtimevoice.app import create_app
-from realtimevoice.webrtc import PacedPcmTrack, parse_dcid, rewrite_candidates, sanitize_session
+from realtimevoice.webrtc import (
+    AppCompat,
+    PacedPcmTrack,
+    cap_tool_output,
+    parse_dcid,
+    rewrite_candidates,
+    sanitize_session,
+    scrub_fatal_markers,
+)
 from webrtc_peer import Peer, api_client, auth, make_app, post_call
 
 OFFER = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\n"
@@ -45,6 +53,112 @@ def test_sanitize_session_does_not_touch_its_input():
     source = {"audio": {"output": {"speed": 2}}}
     sanitize_session(source, [])
     assert source == {"audio": {"output": {"speed": 2}}}
+
+
+@pytest.mark.parametrize("eagerness,expected", [("low", 800), ("high", 300), ("medium", None), ("auto", None), (None, None)])
+def test_semantic_vad_eagerness_maps_to_silence(eagerness, expected):
+    td = {"type": "semantic_vad", "create_response": True, "interrupt_response": False}
+    if eagerness:
+        td["eagerness"] = eagerness
+    warnings: list[str] = []
+    out = sanitize_session({"audio": {"input": {"turn_detection": td}}}, warnings, transport_fields=False)
+    mapped = out["audio"]["input"]["turn_detection"]
+    assert mapped["type"] == "server_vad" and "eagerness" not in mapped
+    assert mapped.get("silence_duration_ms") == expected
+    assert mapped["create_response"] is True and mapped["interrupt_response"] is False
+    assert warnings == ["semantic_vad_mapped_to_server_vad"]
+
+
+def test_eagerness_never_overrides_a_silence_the_client_set():
+    td = {"type": "semantic_vad", "eagerness": "low", "silence_duration_ms": 500}
+    out = sanitize_session({"turn_detection": td}, None)
+    assert out["turn_detection"] == {"type": "server_vad", "silence_duration_ms": 500}
+
+
+def test_websocket_mode_keeps_audio_formats_but_still_drops_type_and_model():
+    session = {"type": "realtime", "model": "m", "audio": {"output": {"format": {"type": "audio/pcm"}, "speed": 1.1}}}
+    out = sanitize_session(session, None, transport_fields=False)
+    assert out == {"audio": {"output": {"format": {"type": "audio/pcm"}, "speed": 1.1}}}
+
+
+def test_app_compat_records_the_voice_and_strips_a_repeat():
+    compat = AppCompat("webrtc")
+    initial = compat.initial({"audio": {"output": {"voice": "marin"}}, "instructions": "a"}, [])
+    assert compat.client_voice == "marin" and initial["audio"]["output"]["voice"] == "marin"
+    update = compat.inbound({"type": "session.update", "session": {
+        "type": "realtime", "model": "m", "voice": "marin", "instructions": "b",
+        "audio": {"output": {"voice": "marin"}, "input": {"turn_detection": {"type": "semantic_vad", "eagerness": "high"}}}}})
+    session = update["session"]
+    assert session["instructions"] == "b" and "voice" not in session and "voice" not in session["audio"]["output"]
+    assert "type" not in session and "model" not in session
+    assert session["audio"]["input"]["turn_detection"] == {"type": "server_vad", "silence_duration_ms": 300}
+    other = compat.inbound({"type": "session.update", "session": {"audio": {"output": {"voice": "cedar"}}}})
+    assert other["session"]["audio"]["output"]["voice"] == "cedar"
+    # the first voice an update carries is recorded when the call began without one
+    late = AppCompat("webrtc")
+    assert late.initial({}, []) == {} and late.client_voice is None
+    first = late.inbound({"type": "session.update", "session": {"voice": "marin"}})
+    assert late.client_voice == "marin" and "voice" not in first["session"]
+
+
+def test_app_compat_passes_other_events_unchanged():
+    compat = AppCompat("webrtc")
+    for event in (
+        {"type": "conversation.item.truncate", "item_id": "i", "content_index": 0, "audio_end_ms": 5},
+        {"type": "response.create"},
+        {"type": "response.cancel"},
+        {"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": []}},
+    ):
+        assert compat.inbound(event) is event
+
+
+def test_app_compat_outbound_renames_the_busy_code_and_scrubs():
+    compat = AppCompat("webrtc")
+    busy = compat.outbound({"type": "error", "error": {"type": "already_active_response", "code": "already_active_response", "message": "busy"}})
+    assert busy["error"]["code"] == busy["error"]["type"] == "conversation_already_has_active_response"
+    assert compat.outbound({"type": "response.done"}) == {"type": "response.done"}
+    scrubbed = compat.outbound({"type": "error", "error": {"type": "x", "code": "llm_http_error", "message": "Permission denied"}})
+    assert scrubbed["error"]["message"] == "access denied"
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("invalid_api_key", "invalid_credential"),
+        ("Insufficient_Quota", "usage_limit"),
+        ("model_not_found", "unknown_model"),
+        ("Incorrect API key provided", "Incorrect credential provided"),
+        ("bad api_key", "bad credential"),
+        ("api-key", "credential"),
+        ("Authentication failed", "auth failed"),
+        ("Permission denied", "access denied"),
+        ("missing permissions", "missing access"),
+        ("quota exceeded", "usage limit exceeded"),
+        ("Billing hard limit", "usage limit hard limit"),
+        ("all fine", "all fine"),
+    ],
+)
+def test_scrub_fatal_markers_one_case_per_marker(text, expected):
+    event = {"type": "error", "error": {"type": text, "code": text, "message": text, "fatal": False}}
+    error = scrub_fatal_markers(event)["error"]
+    assert error["type"] == error["code"] == error["message"] == expected and error["fatal"] is False
+    assert event["error"]["message"] == text  # the input is not touched
+
+
+def test_scrub_fatal_markers_leaves_other_events_alone():
+    event = {"type": "response.done", "response": {"status": "permission"}}
+    assert scrub_fatal_markers(event) is event
+
+
+def test_cap_tool_output():
+    small = {"type": "function_call_output", "call_id": "c", "output": "x" * 12_000}
+    assert cap_tool_output(small) is small
+    big = {"type": "function_call_output", "call_id": "c", "output": "y" * 12_005}
+    capped = cap_tool_output(big)
+    assert capped["output"] == "y" * 12_000 + "\n[output truncated: 5 more characters]"
+    assert len(big["output"]) == 12_005 and capped["call_id"] == "c"
+    message = {"type": "message", "output": "y" * 20_000}
+    assert cap_tool_output(message) is message
 
 
 @pytest.mark.parametrize("raw,expected", [(None, None), ("0", 0), ("7", 7), ("65534", 65534)])

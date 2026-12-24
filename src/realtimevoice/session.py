@@ -430,6 +430,8 @@ class ResponseContext:
     tts_ahead: list = field(default_factory=list)
     # spoken verbatim instead of asking the LLM (speak())
     static_text: str | None = None
+    # response.create {"response": {"tools": []}}: this response gets no tools
+    no_tools: bool = False
 
 
 @dataclass
@@ -535,6 +537,10 @@ class RealtimeSession:
         # coalesced internal auto-response request (epoch of the requesting
         # turn, or None); flushed once the active response finishes
         self._auto_queued_epoch: int | None = None
+        # a continuation the client asked for while a response was active, and
+        # the hold that keeps VAD-driven responses queued (Live delegation)
+        self._continuation_pending = False
+        self._auto_hold = False
         # ---- B1 diagnostics: metadata-only provenance/timing state ----
         # items appended to the conversation since the last response was
         # reserved, keyed by item type (counts only, never content)
@@ -684,13 +690,23 @@ class RealtimeSession:
             return
         self._out.emit({"event_id": self._next_event_id(), **event})
 
-    def _emit_error(self, message: str, *, code: str = "invalid_request_error", fatal: bool = False) -> None:
-        self._emit(
-            {
-                "type": "error",
-                "error": {"type": code, "code": code, "message": sanitize_error_text(message), "fatal": fatal},
-            }
-        )
+    def _emit_error(
+        self,
+        message: str,
+        *,
+        code: str = "invalid_request_error",
+        fatal: bool = False,
+        client_event_id: str | None = None,
+    ) -> None:
+        error: dict[str, Any] = {"type": code, "code": code, "message": sanitize_error_text(message), "fatal": fatal}
+        if self._sink is not None:
+            # a call (WebRTC) names the client event an error answers: the app
+            # treats an error without one as a fault of the call itself. The
+            # WebSocket keeps its error shape.
+            event_id = client_event_id or self._current_event_id
+            if event_id:
+                error["event_id"] = event_id
+        self._emit({"type": "error", "error": error})
         self._log("error_emitted", code=code)
 
     def _log(self, action: str, *, level: int = logging.INFO, **fields: Any) -> None:
@@ -955,7 +971,9 @@ class RealtimeSession:
             self._emit_error(f"content_index {content_index} holds no audio transcript", code="invalid_content_index")
             return False
         part["transcript"] = part["transcript"][:cut_chars]
-        item["truncated_audio_ms"] = audio_end_ms
+        # a client truncate after our own (the app sends one on barge-in) only
+        # ever shortens the item again
+        item["truncated_audio_ms"] = min(item.get("truncated_audio_ms", audio_end_ms), audio_end_ms)
         self._emit(
             {
                 "type": "conversation.item.truncated",
@@ -1066,6 +1084,10 @@ class RealtimeSession:
         self._profile_route = route
         self._profile_language = profile_language or ""
         self._route_pending = False
+        if self._continuation_pending:
+            # asked for while the route was pending: it starts now (after this update)
+            self._continuation_pending = False
+            self._spawn(self._start_continuation())
         # keep the frozen-voice machinery for later updates: identical voice
         # is a no-op, any different voice is rejected (voice_route_frozen)
         resolved_route = dict(route)
@@ -1794,6 +1816,43 @@ class RealtimeSession:
             return
         self._request_response({}, source=source, static_text=text)
 
+    def request_continuation(self) -> None:
+        """Answer now, or as soon as the active response ends: the phone gave
+        the model something new (a tool result, a note to relay). Never a busy
+        error, and always before a queued VAD response."""
+        if self._closed:
+            return
+        if self._active_response is None and not self._route_pending:
+            self._request_response({}, source="client")
+        else:
+            self._continuation_pending = True
+
+    def request_side_response(self) -> bool:
+        """A response with no tools, only when nothing is active (a note to
+        relay while tools run elsewhere). False when it was not started."""
+        if self._closed or self._active_response is not None or self._route_pending:
+            return False
+        self._request_response({"tools": []}, source="client")
+        return True
+
+    async def _start_continuation(self) -> None:
+        # yield once so the cleanup of the response that just ended finishes first
+        await asyncio.sleep(0)
+        if self._closed:
+            return
+        if self._active_response is not None or self._route_pending:
+            self._continuation_pending = True
+            return
+        self._request_response({}, source="client")
+
+    def hold_auto_responses(self, on: bool) -> None:
+        """While on, VAD-driven responses stay queued (the latest turn only)
+        even when nothing is active: a delegation owns the conversation until
+        the phone has run its tools. Off flushes what was queued."""
+        self._auto_hold = on
+        if not on and self._auto_queued_epoch is not None and self._active_response is None and not self._closed:
+            self._spawn(self._flush_queued_auto())
+
     def _request_response(
         self,
         req: dict[str, Any],
@@ -1817,6 +1876,11 @@ class RealtimeSession:
         instructions = req.get("instructions")
         if instructions is not None and not isinstance(instructions, str):
             raise ProtocolError("response.instructions must be a string")
+        if self._auto_hold and source == "auto":
+            queued = self._turn_epoch if turn_epoch is None else turn_epoch
+            self._auto_queued_epoch = queued
+            self._log("auto_response_held", source=source, turn_epoch=queued, turn_queue=self._turns.qsize())
+            return
         if self._active_response is not None:
             if source in ("client", "commentary"):
                 # public API: an explicit response.create during an active
@@ -1844,6 +1908,16 @@ class RealtimeSession:
                     turn_queue=self._turns.qsize(),
                 )
             return
+        if (
+            source != "auto"
+            and static_text is None
+            and req.get("tools") != []  # a side response without tools answers nothing held
+            and self._auto_queued_epoch is not None
+        ):
+            # this response answers the conversation as it is now, which holds
+            # the turn the queued auto request was for: a second answer would repeat it
+            self._log("auto_response_absorbed", turn_epoch=self._auto_queued_epoch)
+            self._auto_queued_epoch = None
         resp = ResponseContext(
             id=self._next_id("resp"),
             gen=self._gen,
@@ -1861,6 +1935,7 @@ class RealtimeSession:
             turn_epoch=self._turn_epoch,
             pacing=self._pacing_on(),
             static_text=static_text,
+            no_tools=req.get("tools") == [],
         )
         # atomic reservation: the slot is taken synchronously, before the
         # task is spawned — back-to-back create events can never double-book
@@ -2179,6 +2254,12 @@ class RealtimeSession:
             self._last_assistant_transcript = transcript
         self._last_response_done_at = now
         self._last_estimated_tail_ms = tail_ms
+        if self._continuation_pending:
+            # the client asked for the next response while this one ran: it
+            # goes before any queued VAD response, which keeps its place
+            self._continuation_pending = False
+            self._spawn(self._start_continuation())
+            return
         self._schedule_queued_auto(status)
 
     def _schedule_queued_auto(self, status: str) -> None:
@@ -2187,7 +2268,8 @@ class RealtimeSession:
         cleanly completed response, and never reentrantly during interrupt()
         (scheduled onto the loop so state is coherent first)."""
         epoch = self._auto_queued_epoch
-        if epoch is None:
+        if epoch is None or self._auto_hold:
+            # held: the queue waits for hold_auto_responses(False)
             return
         if status != "completed":
             self._auto_queued_epoch = None
@@ -2273,7 +2355,7 @@ class RealtimeSession:
                 stream_source = _static_stream(resp.static_text)
             else:
                 messages = self._build_messages(resp.instructions)
-                tools = self._chat_tools()
+                tools = None if resp.no_tools else self._chat_tools()
                 # H5 request shape: how the context is laid out (roles in order,
                 # counts, tools) — never the text itself
                 self._log(

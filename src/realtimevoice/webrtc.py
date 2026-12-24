@@ -34,6 +34,7 @@ from .transport import Opened, close_opened, open_session, pump_events
 logger = logging.getLogger("realtimevoice.webrtc")
 
 __all__ = [
+    "AppCompat",
     "CallLimitError",
     "CallRegistry",
     "InvalidOffer",
@@ -41,8 +42,10 @@ __all__ = [
     "WebRtcCall",
     "WebRtcConfig",
     "parse_dcid",
+    "cap_tool_output",
     "rewrite_candidates",
     "sanitize_session",
+    "scrub_fatal_markers",
 ]
 
 SAMPLE_RATE = 24_000
@@ -84,15 +87,14 @@ def sanitize_session(
     """The client's session as `initial_session`: what a WebRTC client sends
     for its own transport (type, model, audio formats, speed) is dropped, and
     `semantic_vad` becomes `server_vad` with a warning. Instructions, voice,
-    tools and the rest are honoured exactly as on the WebSocket."""
+    tools and the rest are honoured exactly as on the WebSocket. With
+    `transport_fields=False` (the WebSocket carries audio formats itself, they
+    are validated as usual) only `type`, `model` and the VAD are touched."""
     out = copy.deepcopy(session) if isinstance(session, dict) else {}
     out.pop("type", None)
     out.pop("model", None)
-    if not transport_fields:
-        # the WebSocket carries audio formats itself: they are validated as usual
-        return out
     audio = out.get("audio")
-    if isinstance(audio, dict):
+    if transport_fields and isinstance(audio, dict):
         for side, keys in (("input", ("format",)), ("output", ("format", "speed"))):
             part = audio.get(side)
             if isinstance(part, dict):
@@ -102,13 +104,122 @@ def sanitize_session(
     def fix_vad(td: Any) -> None:
         if isinstance(td, dict) and td.get("type") == "semantic_vad":
             td["type"] = "server_vad"
+            eagerness = td.pop("eagerness", None)
+            if "silence_duration_ms" not in td and eagerness in EAGERNESS_SILENCE_MS:
+                td["silence_duration_ms"] = EAGERNESS_SILENCE_MS[eagerness]
             if warnings is not None and "semantic_vad_mapped_to_server_vad" not in warnings:
                 warnings.append("semantic_vad_mapped_to_server_vad")
+                logger.info("semantic_vad_mapped_to_server_vad")
 
     fix_vad(out.get("turn_detection"))
     if isinstance(audio, dict) and isinstance(audio.get("input"), dict):
         fix_vad(audio["input"].get("turn_detection"))
     return out
+
+
+# ------------------------------------------------------------ app compatibility
+
+# `semantic_vad` eagerness as the silence that ends a turn; medium, auto and a
+# missing value keep the set's own
+EAGERNESS_SILENCE_MS = {"low": 800, "high": 300}
+MAX_TOOL_OUTPUT_CHARS = 12_000
+
+# The app ends the call when an error's type, code or message holds one of
+# these words, whatever the error is about. Upstream text can carry them
+# ("Permission denied", "invalid_api_key"): they are reworded, in this order.
+_FATAL_MARKERS = (
+    (re.compile(r"invalid_api_key", re.I), "invalid_credential"),
+    (re.compile(r"insufficient_quota", re.I), "usage_limit"),
+    (re.compile(r"model_not_found", re.I), "unknown_model"),
+    (re.compile(r"api[ _-]?key", re.I), "credential"),
+    (re.compile(r"authentication", re.I), "auth"),
+    (re.compile(r"permissions?", re.I), "access"),
+    (re.compile(r"quota|billing", re.I), "usage limit"),
+)
+
+
+def _scrub_text(text: str) -> str:
+    for pattern, replacement in _FATAL_MARKERS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def scrub_fatal_markers(event: dict[str, Any]) -> dict[str, Any]:
+    """An error event without the words the app treats as fatal (in `type`,
+    `code` and `message`). Returns a copy; other events pass unchanged."""
+    error = event.get("error")
+    if event.get("type") != "error" or not isinstance(error, dict):
+        return event
+    cleaned = dict(error)
+    for key in ("type", "code", "message"):
+        if isinstance(cleaned.get(key), str):
+            cleaned[key] = _scrub_text(cleaned[key])
+    return {**event, "error": cleaned}
+
+
+def cap_tool_output(item: dict[str, Any]) -> dict[str, Any]:
+    """A `function_call_output` item whose output is bounded, so one huge tool
+    result cannot fill the model's context. Returns a copy when it cuts."""
+    output = item.get("output")
+    if item.get("type") != "function_call_output" or not isinstance(output, str):
+        return item
+    if len(output) <= MAX_TOOL_OUTPUT_CHARS:
+        return item
+    more = len(output) - MAX_TOOL_OUTPUT_CHARS
+    return {**item, "output": output[:MAX_TOOL_OUTPUT_CHARS] + f"\n[output truncated: {more} more characters]"}
+
+
+class AppCompat:
+    """What the OpenCode app's Realtime client needs between it and the
+    session: its `semantic_vad` and repeated voice in `session.update`, a bounded
+    tool output, the busy code it waits for and errors without words it takes
+    as fatal. `mode` is "webrtc" (data channel) or "websocket" (ephemeral token)."""
+
+    def __init__(self, mode: str):
+        self.mode = mode
+        self.client_voice: str | None = None
+
+    def _record_voice(self, session: dict[str, Any]) -> str | None:
+        audio = session.get("audio")
+        output = audio.get("output") if isinstance(audio, dict) else None
+        voice = output.get("voice") if isinstance(output, dict) else None
+        if not isinstance(voice, str):
+            voice = session.get("voice")
+        return voice if isinstance(voice, str) else None
+
+    def initial(self, session: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
+        out = sanitize_session(session, warnings, transport_fields=self.mode == "webrtc")
+        self.client_voice = self._record_voice(out)
+        return out
+
+    def inbound(self, event: dict[str, Any]) -> dict[str, Any]:
+        etype = event.get("type")
+        if etype == "session.update" and isinstance(event.get("session"), dict):
+            payload = sanitize_session(event["session"], None, transport_fields=self.mode == "webrtc")
+            voice = self._record_voice(payload)
+            if self.client_voice is None:
+                self.client_voice = voice
+            if voice is not None and voice == self.client_voice:
+                # the app repeats its voice on every update: not a change
+                payload.pop("voice", None)
+                audio = payload.get("audio")
+                if isinstance(audio, dict) and isinstance(audio.get("output"), dict):
+                    audio["output"].pop("voice", None)
+            return {**event, "session": payload}
+        item = event.get("item")
+        if etype == "conversation.item.create" and isinstance(item, dict) and item.get("type") == "function_call_output":
+            return {**event, "item": cap_tool_output(item)}
+        return event
+
+    def outbound(self, event: dict[str, Any]) -> dict[str, Any]:
+        if event.get("type") != "error" or not isinstance(event.get("error"), dict):
+            return event
+        error = event["error"]
+        if error.get("code") == "already_active_response":
+            # the code the app keeps an owed reply for
+            event = {**event, "error": {**error, "code": "conversation_already_has_active_response",
+                                        "type": "conversation_already_has_active_response"}}
+        return scrub_fatal_markers(event)
 
 
 _CANDIDATE_RE = re.compile(r"^(a=candidate:\S+ \d+ \S+ \d+ )(\S+)( \d+ typ host\b.*)$")
@@ -339,6 +450,7 @@ class WebRtcCall:
         *,
         call_id: str | None = None,
         live: Any = None,
+        compat: AppCompat | None = None,
         idle_timeout_s: float | None = None,
     ):
         self.id = call_id or f"rtc_{uuid.uuid4().hex[:24]}"
@@ -346,6 +458,7 @@ class WebRtcCall:
         self.registry = registry
         self.cfg = cfg
         self.live = live
+        self.compat = compat
         self.idle_timeout_s = idle_timeout_s if idle_timeout_s is not None else cfg.idle_timeout_s
         self.track = PacedPcmTrack()
         self.pc: RTCPeerConnection | None = None
@@ -438,7 +551,11 @@ class WebRtcCall:
         self._pump_started = True
 
         async def send(event: dict[str, Any]) -> None:
-            for out in self.live.outbound(event) if self.live is not None else (event,):
+            if self.live is not None:
+                outs = self.live.outbound(event)
+            else:
+                outs = [self.compat.outbound(event) if self.compat is not None else event]
+            for out in outs:
                 self.send_json(out)
 
         task = self._spawn(pump_events(self.opened.session, send))
@@ -474,7 +591,7 @@ class WebRtcCall:
         if self.live is not None:
             self.live.inbound(self, event)
         else:
-            session.handle_event(event)
+            session.handle_event(self.compat.inbound(event) if self.compat is not None else event)
 
     def request_close(self, reason: str) -> None:
         """Close the call from inside an event handler."""
@@ -554,6 +671,8 @@ class WebRtcCall:
         while True:
             await asyncio.sleep(tick)
             now = time.monotonic()
+            if self.live is not None:
+                self.live.tick(now)
             if now - connected_at >= self.cfg.max_call_s:
                 await self.close("max_duration")
                 return

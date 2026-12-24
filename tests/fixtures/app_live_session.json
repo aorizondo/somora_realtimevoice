@@ -1,0 +1,52 @@
+{
+  "model": "gpt-live-1.1",
+  "instructions": "FRONT",
+  "audio": {
+    "output": {
+      "voice": "marin"
+    }
+  },
+  "delegation": {
+    "type": "responses",
+    "responses": {
+      "model": "gpt-6.1-sol",
+      "instructions": "DELEGATE screen=S1",
+      "tools": [
+        {
+          "type": "function",
+          "name": "list_sessions",
+          "description": "List the coding sessions.",
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false
+          },
+          "strict": false
+        },
+        {
+          "type": "function",
+          "name": "open_session",
+          "description": "Open a coding session by id.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "The session id."
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          },
+          "strict": false
+        }
+      ],
+      "reasoning": {
+        "effort": "low"
+      }
+    }
+  }
+}

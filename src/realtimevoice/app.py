@@ -237,6 +237,7 @@ def create_app(
     async def realtime_endpoint(websocket: WebSocket, model: str = "") -> None:
         initial_session: dict | None = None
         warnings: list[str] = []
+        compat = None
         if not require_ws_auth(websocket, app.state.auth_token):
             # an ephemeral token (client_secrets) is the other way in: single
             # use, and it carries the session the client asked for
@@ -252,9 +253,12 @@ def create_app(
                     websocket, 403, "model_mismatch", "the token was issued for another model", close_code=4403
                 )
                 return
-            from .webrtc import sanitize_session
+            from .webrtc import AppCompat
 
-            initial_session = sanitize_session(entry, warnings, transport_fields=False)
+            # a client that got its token from client_secrets is the app's
+            # Realtime client: the same compatibility rules as on its data channel
+            compat = AppCompat("websocket")
+            initial_session = compat.initial(entry, warnings)
         try:
             opened = await open_session(
                 app, model, initial_session=initial_session or None, warnings=warnings
@@ -267,7 +271,7 @@ def create_app(
             await websocket.accept(subprotocol=ws_subprotocol_to_accept(websocket))
 
             async def send(event: dict) -> None:
-                await websocket.send_json(event)
+                await websocket.send_json(compat.outbound(event) if compat is not None else event)
 
             opened.sender_task = asyncio.get_running_loop().create_task(pump_events(session, send))
             try:
@@ -288,7 +292,7 @@ def create_app(
                         session._emit_error("invalid JSON frame", code="invalid_json")
                         continue
                     if isinstance(event, dict):
-                        session.handle_event(event)
+                        session.handle_event(compat.inbound(event) if compat is not None else event)
                     else:
                         session._emit_error("event must be a JSON object", code="invalid_json")
             except WebSocketDisconnect:
