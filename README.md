@@ -5,8 +5,8 @@ run somora's voice calls on your own speech recognition, language model and
 speech output instead of OpenAI's realtime API.
 
 It speaks the **OpenAI GA Realtime protocol** over a WebSocket (`/v1/realtime`)
-and over **WebRTC** (`/v1/realtime/calls`, for the Test page and OpenCode's
-voice) and runs inference through **generic, configurable HTTP STT / LLM / TTS backends**
+and over **WebRTC** (`/v1/realtime/calls`, for the Test page and the OpenCode
+app's voice) and runs inference through **generic, configurable HTTP STT / LLM / TTS backends**
 (for example an OpenAI-compatible server on your LAN). somora is its main
 client, but any client that talks the public OpenAI Realtime protocol —
 including a plain browser — can connect; backend credentials never reach
@@ -34,10 +34,11 @@ Reference docs:
 - [`docs/models.md`](docs/models.md) — what a model server must offer, every
   field of a model entry, and the models tested with their settings.
 - [`docs/somora.md`](docs/somora.md) — connecting somora's voice calls.
-- [`docs/opencode.md`](docs/opencode.md) — connecting OpenCode's voice
-  (2.6.0 or newer), over WebRTC or WebSocket.
-- [`docs/webrtc.md`](docs/webrtc.md) — the WebRTC endpoints, events, the
-  best-effort GPT-Live dialect, settings and networking (UDP, TURN).
+- [`docs/opencode.md`](docs/opencode.md) — running the OpenCode mobile app's
+  voice calls (Realtime and GPT-Live) on this server, through an OpenCode
+  server (2.6.6 or newer).
+- [`docs/webrtc.md`](docs/webrtc.md) — the WebRTC endpoints, events, the app's
+  compatibility rules, the GPT-Live dialect, settings and networking (UDP, TURN).
 - [`docs/sets.md`](docs/sets.md) — sets, realtime `model` namespaces,
   resolution rules and error codes.
 - [`docs/diagnostics.md`](docs/diagnostics.md) — lifecycle metadata and the diagnostic
