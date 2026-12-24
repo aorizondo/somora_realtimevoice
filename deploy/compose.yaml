@@ -28,6 +28,21 @@ services:
       # never committed. Leave unset to generate one in server.json on first start.
       REALTIMEVOICE_AUTH_TOKEN: ${REALTIMEVOICE_AUTH_TOKEN:-}
       REALTIMEVOICE_REVISION: ${RTV_IMAGE_TAG:-unknown}
+      # WebRTC (Test page, OpenCode voice) needs UDP, which the published TCP
+      # port above does not carry. Recommended: host networking, see
+      # compose.webrtc-host.example.yaml. Alternative on this bridge network:
+      # publish a UDP range 1:1, pin the container's ephemeral ports to it and
+      # tell the server which address to put in its answer. Uncomment all of:
+      #   ports:   - "${RTV_BIND_ADDR:?}:${RTV_WEBRTC_UDP_RANGE:?}:${RTV_WEBRTC_UDP_RANGE:?}/udp"
+      #            (RTV_WEBRTC_UDP_RANGE like 50000-50099, the same range on both sides)
+      #   sysctls: net.ipv4.ip_local_port_range: "50000 50099"
+      #            (aiortc has no port-range option; this sysctl is not allowed with host networking)
+      #   REALTIMEVOICE_WEBRTC_ADVERTISED_IP: ${RTV_BIND_ADDR:?}
+      #            (rewrites IPv4 host candidates in the answer; untested behind Docker NAT)
+      # Other switches: REALTIMEVOICE_WEBRTC_ENABLED, _ICE_SERVERS (TURN for
+      # phones off the LAN), _MAX_CALLS, _CONNECT_TIMEOUT_S, _IDLE_TIMEOUT_S,
+      # _MAX_CALL_S; see docs/webrtc.md. The TLS terminator below carries the
+      # signalling only; the media never goes through it.
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status == 200 else 1)"]
       interval: 30s
@@ -56,7 +71,7 @@ services:
     depends_on:
       - app
     ports:
-      - "${RTV_BIND_ADDR}:${RTV_HTTPS_PORT:-8444}:8444"
+      - "${RTV_BIND_ADDR:?}:${RTV_HTTPS_PORT:-8444}:8444"
     environment:
       RTV_TLS_HOSTNAME: ${RTV_TLS_HOSTNAME:?}
       RTV_ACME_EMAIL: ${RTV_ACME_EMAIL:-}

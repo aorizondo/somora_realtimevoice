@@ -27,6 +27,9 @@ RUN apt-get update \
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 
+# WebRTC (aiortc) comes from wheels, so no extra system packages are needed.
+# Its media is UDP: the container needs host networking or a published UDP
+# range, see deploy/compose.webrtc-host.example.yaml and docs/webrtc.md.
 RUN pip install --no-cache-dir .
 
 RUN useradd --create-home --shell /usr/sbin/nologin rtv \
@@ -34,6 +37,7 @@ RUN useradd --create-home --shell /usr/sbin/nologin rtv \
     && chown -R rtv:rtv /app
 USER rtv
 
+# TCP only: WebRTC media uses UDP ports that are not declared here.
 EXPOSE 8000
 
 # /api/health is the unauthenticated liveness path; no curl in slim, so use

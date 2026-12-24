@@ -137,7 +137,7 @@ def test_compose_parses_and_is_host_neutral():
     tls_volumes = " ".join(str(v) for v in tls["volumes"])
     assert "${RTV_TLS_DIR:?}/certs" in tls_volumes
     assert "${RTV_TLS_DIR:?}/caddy-data" in tls_volumes
-    assert "${RTV_BIND_ADDR}:${RTV_HTTPS_PORT:-8444}" in tls["ports"][0]
+    assert "${RTV_BIND_ADDR:?}:${RTV_HTTPS_PORT:-8444}" in tls["ports"][0]
 
 
 def test_compose_required_vars_are_guarded():

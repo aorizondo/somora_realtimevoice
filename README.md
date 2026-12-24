@@ -4,8 +4,9 @@ The local voice server for [somora](https://github.com/thenaxon/somora_agent):
 run somora's voice calls on your own speech recognition, language model and
 speech output instead of OpenAI's realtime API.
 
-It speaks the **OpenAI GA Realtime WebSocket protocol** (`/v1/realtime`) and
-runs inference through **generic, configurable HTTP STT / LLM / TTS backends**
+It speaks the **OpenAI GA Realtime protocol** over a WebSocket (`/v1/realtime`)
+and over **WebRTC** (`/v1/realtime/calls`, for the Test page and OpenCode's
+voice) and runs inference through **generic, configurable HTTP STT / LLM / TTS backends**
 (for example an OpenAI-compatible server on your LAN). somora is its main
 client, but any client that talks the public OpenAI Realtime protocol —
 including a plain browser — can connect; backend credentials never reach
@@ -17,7 +18,9 @@ clients. To connect somora, see [`docs/somora.md`](docs/somora.md).
 - Bounded buffers and bounded turn queues everywhere; the WebSocket receive loop never
   awaits backend work.
 - Authenticated access (Bearer token) for HTTP and WebSocket, including the browser.
-- A management UI at `/ui/`: Sets (what an agent speaks with), Voices, Models, a Test page and Settings.
+- WebRTC calls (Opus audio, events on a data channel) next to the WebSocket;
+  the media is UDP, see [`docs/webrtc.md`](docs/webrtc.md#networking).
+- A management UI at `/ui/`: Sets (what an agent speaks with), Voices, Models, a Test page (WebSocket or WebRTC) and Settings.
 
 <p>
   <a href="docs/images/set-page.png"><img src="docs/images/set-page.png" width="49%" alt="A set: listens with, thinks with, speaks as a cloned voice, speaking model and language, with Try it" /></a>
@@ -31,6 +34,10 @@ Reference docs:
 - [`docs/models.md`](docs/models.md) — what a model server must offer, every
   field of a model entry, and the models tested with their settings.
 - [`docs/somora.md`](docs/somora.md) — connecting somora's voice calls.
+- [`docs/opencode.md`](docs/opencode.md) — connecting OpenCode's voice
+  (2.6.0 or newer), over WebRTC or WebSocket.
+- [`docs/webrtc.md`](docs/webrtc.md) — the WebRTC endpoints, events, the
+  best-effort GPT-Live dialect, settings and networking (UDP, TURN).
 - [`docs/sets.md`](docs/sets.md) — sets, realtime `model` namespaces,
   resolution rules and error codes.
 - [`docs/diagnostics.md`](docs/diagnostics.md) — lifecycle metadata and the diagnostic
@@ -69,8 +76,9 @@ for microphone access). Log in with the **instance token**:
 
 Rotate the token by changing the env value or deleting `server.json` and
 restarting the service. WebSocket clients authenticate with `Authorization:
-Bearer`, `?token=` or the `rtv.bearer.<token>` subprotocol; access logs redact all
-of them.
+Bearer`, `?token=` or the `rtv.bearer.<token>` subprotocol (plus OpenAI's
+`openai-insecure-api-key.<token>` subprotocol, for ephemeral `ek_rtv_` tokens
+only); access logs redact all of them.
 
 ## Docker
 
@@ -82,6 +90,10 @@ docker run --rm -p 8000:8000 -e REALTIMEVOICE_AUTH_TOKEN=... -v "$PWD/data:/app/
 For a persistent single-host deployment (pinned base image, build revision,
 bind-mounted data, healthcheck, backup/restore) use the tooling under
 [`deploy/`](deploy/README.md).
+
+The container above publishes TCP only. **WebRTC media is UDP**: for WebRTC
+calls run it with `--network host` (`deploy/compose.webrtc-host.example.yaml`),
+or publish a UDP range; see [`docs/webrtc.md`](docs/webrtc.md#networking).
 
 ## Backend adapters
 
@@ -216,8 +228,14 @@ See [`docs/diagnostics.md`](docs/diagnostics.md) for usage.
 - Voice samples are content-addressed under the data dir with private
   permissions. Audio, credentials, backups and runtime state are excluded from
   version control (see `.gitignore`).
-- The server exposes only the OpenAI Realtime WebSocket transport; there is no
-  WebRTC sideband.
+- Clients reach it over the OpenAI Realtime WebSocket or WebRTC. A WebRTC call
+  needs the instance token or a single-use ephemeral token (valid for opening a
+  call only, for the model it was minted for, never for `/api/*`). There is no WebRTC sideband: events travel on
+  the call's own data channel.
+- WebRTC media is UDP straight between the client and the server; a client off
+  the LAN needs a TURN server. See [`docs/webrtc.md`](docs/webrtc.md).
+- Model entries are only checked for an `http`/`https` address (LAN targets are
+  the intended use), so treat the instance token as administrator access.
 
 ## License
 

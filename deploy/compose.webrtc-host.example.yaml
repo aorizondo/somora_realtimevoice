@@ -1,0 +1,66 @@
+# realtimevoice with WebRTC over host networking (EXAMPLE, recommended).
+#
+# WebRTC media is UDP on ports the server picks itself (aiortc has no
+# port-range option). Host networking gives the browser/phone a direct path
+# to the address the server puts in its answer, with no NAT in between. Use
+# this file INSTEAD of compose.yaml (it is complete, not an override):
+#
+#   docker compose -f deploy/compose.webrtc-host.example.yaml \
+#       --env-file deploy/deploy.env up -d
+#
+# Differences to compose.yaml:
+#   - no `ports:` (not allowed with host networking); the server binds the
+#     explicit address `--host ${RTV_BIND_ADDR}` itself, never every interface
+#   - the healthcheck asks that address, not 127.0.0.1
+#   - the `tls` profile is not included: its container reaches the app as
+#     `app:8000`, which does not exist on the host network. Put a TLS reverse
+#     proxy on the host in front of ${RTV_BIND_ADDR}:${RTV_HTTP_PORT} (browsers
+#     need HTTPS for the microphone). The proxy carries signalling only; the
+#     media is UDP between the peer and this host.
+#   - `net.ipv4.ip_local_port_range` cannot be set per container here. The
+#     server's media ports come from the HOST's ephemeral range: limit what is
+#     reachable with the host firewall (allow UDP from your LAN only), or set
+#     the host's sysctl.
+#
+# Candidates in the answer are the host's own addresses, so
+# REALTIMEVOICE_WEBRTC_ADVERTISED_IP is normally not needed. A peer off the
+# LAN needs a TURN server (REALTIMEVOICE_WEBRTC_ICE_SERVERS), see
+# docs/webrtc.md.
+
+name: somora-realtimevoice
+
+services:
+  app:
+    image: somora-realtimevoice:${RTV_IMAGE_TAG:?}
+    container_name: somora-realtimevoice
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - python
+      - -m
+      - realtimevoice
+      - --host
+      - ${RTV_BIND_ADDR:?}
+      - --port
+      - ${RTV_HTTP_PORT:-8766}
+    volumes:
+      - "${RTV_DATA_DIR:?}:/app/data"
+    environment:
+      REALTIMEVOICE_DATA_DIR: /app/data
+      REALTIMEVOICE_AUTH_TOKEN: ${REALTIMEVOICE_AUTH_TOKEN:-}
+      REALTIMEVOICE_REVISION: ${RTV_IMAGE_TAG:-unknown}
+      REALTIMEVOICE_WEBRTC_ENABLED: "1"
+      # TURN for peers off the LAN (JSON list; never logged by the server):
+      #   REALTIMEVOICE_WEBRTC_ICE_SERVERS: '[{"urls":"turn:turn.example.org:3478","username":"<user>","credential":"<secret>"}]'
+      # REALTIMEVOICE_WEBRTC_MAX_CALLS: "4"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://${RTV_BIND_ADDR:?}:${RTV_HTTP_PORT:-8766}/api/health', timeout=3).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

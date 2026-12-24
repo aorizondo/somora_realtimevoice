@@ -56,6 +56,8 @@ export async function renderTestConsole(inner, ctx, profileParam, ticketParam) {
     micDeviceId: "",
     micLabel: "",
     micMissing: false,
+    // "websocket" (default) or "webrtc": how the Test page reaches /v1/realtime
+    transport: "websocket",
   };
 
   // the sets list can change while the page is open (a set switched on or off
@@ -111,6 +113,19 @@ export async function renderTestConsole(inner, ctx, profileParam, ticketParam) {
     if (p.id === state.profileId) opt.selected = true;
     picker.append(opt);
   }
+
+  // transport switch: WebSocket (default) | WebRTC (microphone and answer as
+  // RTP audio, events on the data channel; needs UDP between browser and server)
+  const transportPicker = el("select", { class: "inp", style: "max-width:160px", "aria-label": "Transport", title: "How this page connects to the server" });
+  transportPicker.append(el("option", { value: "websocket", text: "WebSocket" }));
+  transportPicker.append(el("option", { value: "webrtc", text: "WebRTC" }));
+  if (typeof RTCPeerConnection === "undefined") {
+    transportPicker.querySelector('option[value="webrtc"]').disabled = true;
+    transportPicker.title = "This browser does not support WebRTC";
+  }
+  transportPicker.addEventListener("change", () => {
+    state.transport = transportPicker.value === "webrtc" ? "webrtc" : "websocket";
+  });
 
   const routeBox = el("div", { class: "route" });
   const talkState = el("div", { class: "talkstate" });
@@ -314,6 +329,7 @@ export async function renderTestConsole(inner, ctx, profileParam, ticketParam) {
     talkBtn.className = "talkbtn " + (running ? "stop" : "");
     talkBtn.append(el("span", { class: "tb-main", text: running ? "Stop" : "Talk" }));
     talkBtn.setAttribute("aria-label", running ? "Stop" : "Talk");
+    transportPicker.disabled = running; // the transport is fixed for a call
     clear(pills);
     const pillLabels = [["idle", "Idle"], ["listening", "Listening"], ["thinking", "Thinking"], ["speaking", "Speaking"]];
     for (const [key, label] of pillLabels) {
@@ -414,7 +430,7 @@ export async function renderTestConsole(inner, ctx, profileParam, ticketParam) {
         errorBox.append(
           errorBar(
             [
-              ...(/websocket|connection|closed/i.test(message)
+              ...(/websocket|webrtc|connection|closed/i.test(message)
                 ? [
                     el("b", { text: "Could not connect. " }),
                     message,
@@ -603,6 +619,7 @@ export async function renderTestConsole(inner, ctx, profileParam, ticketParam) {
     // (Safari/iOS can otherwise refuse or suspend audio). The stale-revision
     // refresh runs fire-and-forget AFTER the session started, and again when
     // the picker gets focus or the page becomes visible — never awaited here.
+    session.transport = state.transport;
     state.route = null;
     state.warnings = [];
     state.turns = [];
@@ -675,7 +692,7 @@ export async function renderTestConsole(inner, ctx, profileParam, ticketParam) {
     ctx.shell.breadcrumb([{ label: "Test" }]),
     el("div", { class: "topbar-editor" }, [
       el("div", {}, [title, el("div", { class: "h1sub", text: "Talk to a set the way somora does — over the realtime protocol." })]),
-      el("div", { class: "head-actions" }, [el("label", { class: "sr-only", for: "test-profile", text: "Set" }), picker]),
+      el("div", { class: "head-actions" }, [el("label", { class: "sr-only", for: "test-profile", text: "Set" }), picker, transportPicker]),
     ]),
     draftBanner,
     routeBox,

@@ -13,6 +13,7 @@ one CPU core.
 | Needs | Docker with compose | Python 3.11 or newer; ffmpeg only for models that answer in MP3 |
 | Updates | build a new image, switch the tag | `git pull`, `pip install`, restart the service |
 | HTTPS | optional Caddy container in `deploy/` | a reverse proxy of your choice (examples below) |
+| WebRTC (UDP) | host networking, see below | allow UDP from your LAN in the firewall |
 | Backups | `deploy/backup-data.sh` | copy the data directory |
 
 Either way, **all state lives in one data directory**; the code holds no
@@ -116,6 +117,25 @@ Restarting ends running calls; check `GET /api/session-auth-check`
 server upgrades `settings.json` at start and keeps the exact old file beside
 it; to go back to the older version, restore that file as well.
 
+## WebRTC (UDP)
+
+Calls over WebRTC ([`webrtc.md`](webrtc.md): the Test page's WebRTC mode,
+[OpenCode's voice](opencode.md)) send their audio as UDP between the client and
+the server. The HTTP port, a reverse proxy and the TLS container carry only the
+call set-up. Nothing to install: the WebRTC library comes with `pip install .`
+and the image. What to arrange:
+
+- **Directly on a VM:** allow UDP from your LAN in the firewall. The server uses
+  ports the system picks at random; `net.ipv4.ip_local_port_range` narrows them.
+- **Docker:** the quick start above publishes TCP only. Use host networking
+  (`deploy/compose.webrtc-host.example.yaml`, see
+  [`deploy/README.md`](../deploy/README.md#webrtc-udp)); the bridge alternative
+  publishes a UDP range.
+- **A client outside your LAN** needs a TURN server
+  (`REALTIMEVOICE_WEBRTC_ICE_SERVERS`); without one its call fails after 20 s.
+- `REALTIMEVOICE_WEBRTC_ENABLED=0` turns WebRTC off; the WebSocket is not
+  affected.
+
 ## HTTPS
 
 Browsers allow the microphone only in a secure context: `https://`, or
@@ -123,7 +143,8 @@ Browsers allow the microphone only in a secure context: `https://`, or
 when you open the UI from another machine. somora itself connects over
 `ws://` on the LAN or `wss://` behind a proxy.
 
-The proxy must pass WebSockets through. With Caddy:
+The proxy must pass WebSockets through (and `POST /v1/realtime/calls`, a
+multipart upload of a few KiB, for WebRTC). With Caddy:
 
 ```
 voice.example.org {

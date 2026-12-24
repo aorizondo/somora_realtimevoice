@@ -83,6 +83,60 @@ export const api = {
   raw: (path, opts) => request(path, { ...opts, raw: true }),
 };
 
+/* ----------------------------- realtime calls ----------------------------- */
+
+/** Error body of the realtime endpoints: {"error":{"type","code","message"}}
+ *  (OpenAI-shaped, never `detail`). */
+async function parseCallError(resp) {
+  let body = {};
+  try {
+    body = await resp.json();
+  } catch {
+    body = {};
+  }
+  const err = (body && body.error) || {};
+  return new ApiError(resp.status, err.code || "", err.message || resp.statusText || `HTTP ${resp.status}`, body);
+}
+
+/** Path part of a Location header (it may be absolute or relative). */
+function callPath(location) {
+  return String(location || "").replace(/^https?:\/\/[^/]+/, "");
+}
+
+/** WebRTC: POST the browser's SDP offer to /v1/realtime/calls (multipart
+ *  `sdp` + `session`, Bearer token). Resolves to the SDP answer and the call's
+ *  Location (`/v1/realtime/calls/rtc_<id>`). */
+export async function createRealtimeCall(model, sdp, session, opts) {
+  const token = (opts && opts.token) || getToken();
+  const fd = new FormData();
+  fd.append("sdp", sdp);
+  fd.append("session", JSON.stringify(session || { type: "realtime", model: model || "" }));
+  const resp = await fetch("/v1/realtime/calls", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + token },
+    body: fd,
+  });
+  if (resp.status === 401) {
+    emitUnauthorized();
+    throw new AuthError();
+  }
+  if (!resp.ok) throw await parseCallError(resp);
+  return { sdp: await resp.text(), location: resp.headers.get("Location") || "" };
+}
+
+/** End a call: POST {Location}/hangup. Best effort: the server also ends the
+ *  call when the peer connection closes. */
+export async function hangupCall(location, opts) {
+  const path = callPath(location);
+  if (!path) return;
+  const token = (opts && opts.token) || getToken();
+  const resp = await fetch(path + "/hangup", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + token },
+  });
+  if (!resp.ok && resp.status !== 404) throw await parseCallError(resp);
+}
+
 /* ---------------------------------- sets --------------------------------- */
 
 export const profiles = {

@@ -21,7 +21,8 @@ runtime data directory is mounted from the host (never a named volume).
 | `compose.yaml` | `app` service (published on an explicit bind address) + optional `tls` profile |
 | `deploy.env.example` | template for the required/optional environment variables |
 | `build-image.sh <commit>` | builds from `git archive <commit>` (never the worktree) |
-| `smoke-image.sh <image> [port]` | starts the image on loopback and checks `/api/health` |
+| `smoke-image.sh <image> [port]` | starts the image on loopback, checks that `aiortc` imports and `/api/health` answers |
+| `compose.webrtc-host.example.yaml` | complete alternative to `compose.yaml` with host networking, for WebRTC (UDP) |
 | `compose.override.example.yaml` | optional host-local override template (e.g. bridge subnet) |
 | `backup-data.sh <data_dir> <backup_dir> [--stop-container <name>]... [--allow-running]` | consistent `tar.gz` + `.sha256` + manifest |
 | `restore-data.sh <backup.tar.gz> <new_empty_dir>` | verified restore into an empty dir |
@@ -44,7 +45,8 @@ commit via `git archive`, passes `--build-arg REVISION=<shortsha>` and tags
 `REALTIMEVOICE_REVISION`, so `/api/version` reports it without a `.git`
 checkout. The base image is pinned by digest in the `Dockerfile`.
 
-Smoke-test a built image (removes the container and its temp data dir on exit):
+Smoke-test a built image (checks that the WebRTC library imports and that
+`/api/health` answers; removes the container and its temp data dir on exit):
 
 ```bash
 deploy/smoke-image.sh somora-realtimevoice:<shortsha>
@@ -58,14 +60,49 @@ cp deploy/deploy.env.example deploy/deploy.env
 docker compose --env-file deploy/deploy.env up -d
 ```
 
-Required variables are guarded (`${VAR:?}`) so a missing value fails the
-compose parse instead of silently binding to every interface. The app listens
+Required variables are guarded (`${VAR:?}`), `RTV_BIND_ADDR` in both the app
+and the TLS port mapping, so a missing value fails the compose parse instead of
+silently binding to every interface. The app listens
 on `:8000` inside the container; only the explicit `${RTV_BIND_ADDR}` is
 published on the host (HTTP default `8766`).
 
 The healthcheck calls the unauthenticated liveness path `/api/health` with the
 interpreter's stdlib (the slim image has no `curl`). `/api/version` and the
 management APIs remain token-protected.
+
+### WebRTC (UDP)
+
+WebRTC calls (the Test page's WebRTC mode, OpenCode's voice; see
+[`docs/webrtc.md`](../docs/webrtc.md)) send audio as UDP directly between the
+client and the app. The TCP port in `compose.yaml` does not carry it, so with
+`compose.yaml` as it is, WebRTC calls do not connect (the WebSocket is
+unaffected). Two ways:
+
+**Host networking (recommended).** Use `compose.webrtc-host.example.yaml`
+instead of `compose.yaml`; it is a complete file, not an override:
+
+```bash
+docker compose -f deploy/compose.webrtc-host.example.yaml \
+    --env-file deploy/deploy.env up -d
+```
+
+The app runs on the host's network with `--host ${RTV_BIND_ADDR}` (still an
+explicit address), so the answer carries the host's real addresses. Limits: no
+`ports:` and no per-container sysctl, so the host firewall decides which UDP
+ports are reachable (allow your LAN only); and the `tls` profile does not fit
+(its container reaches the app as `app:8000`), so put a TLS reverse proxy on the
+host in front of `${RTV_BIND_ADDR}:${RTV_HTTP_PORT}`.
+
+**Bridge with a published UDP range.** In `compose.yaml` (commented lines under
+the app's environment): publish `${RTV_WEBRTC_UDP_RANGE}` one-to-one, pin the
+container's ephemeral ports to it with
+`sysctls: net.ipv4.ip_local_port_range` (the library has no port-range option)
+and set `REALTIMEVOICE_WEBRTC_ADVERTISED_IP` to the address clients reach.
+Not tested behind Docker NAT.
+
+Either way, a client outside the LAN needs a TURN server
+(`REALTIMEVOICE_WEBRTC_ICE_SERVERS`), and the TLS container, when used, carries
+only the signalling.
 
 ### Optional host-local compose override
 
@@ -135,7 +172,8 @@ deploy/check-cert.sh "$RTV_TLS_HOSTNAME" "$RTV_BIND_ADDR:8444"
 ```
 
 Server-to-server clients (for example Somora) bypass the terminator and use
-the app port directly: `ws://<lan-addr>:${RTV_HTTP_PORT}/v1/realtime`.
+the app port directly: `ws://<lan-addr>:${RTV_HTTP_PORT}/v1/realtime`. WebRTC
+media never goes through the terminator (see above).
 
 ## Backup and restore
 

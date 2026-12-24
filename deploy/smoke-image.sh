@@ -6,6 +6,8 @@
 # Usage:
 #   deploy/smoke-image.sh <image> [host_port]
 #
+# It also imports aiortc, so an image built without the WebRTC dependency fails.
+#
 # The container is a throwaway: it is removed on exit and its data dir lives in
 # a temp directory that is deleted afterwards. No host data is touched.
 set -euo pipefail
@@ -38,6 +40,13 @@ docker run -d --rm \
     -v "$DATA_DIR:/app/data" \
     -e REALTIMEVOICE_DATA_DIR=/app/data \
     "$IMAGE" >/dev/null
+
+if ! docker exec "$CONTAINER" python -c "import aiortc" >/dev/null 2>&1; then
+    echo "error: aiortc cannot be imported in the image (WebRTC dependency missing); logs:" >&2
+    docker logs "$CONTAINER" >&2 || true
+    exit 1
+fi
+echo "aiortc: ok" >&2
 
 for _ in $(seq 1 30); do
     if python3 -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:${HOST_PORT}/api/health', timeout=2).status == 200 else 1)" 2>/dev/null; then
